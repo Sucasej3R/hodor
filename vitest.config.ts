@@ -46,6 +46,10 @@ export default defineConfig(async () => {
         TURNSTILE_SITE_KEY: "",
         TURNSTILE_SECRET_KEY: "",
         PUBLIC_BASE_URL: "",
+        // Muse A2 审核三可选变量：钉死为空 = 未配置，避免本地 .dev.vars 泄漏影响无关测试
+        MUSE_API_SECRET: "",
+        MUSE_WEBHOOK_URL: "",
+        MUSE_HOLD_NOTICE: "",
       },
     },
   };

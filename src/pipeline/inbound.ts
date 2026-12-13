@@ -67,10 +67,19 @@ import {
   formatRiskTopicNotice,
   isStartCommand,
 } from "../copy";
-import { parseMaxMessagesPerMinute, parseSupportChatId, parseVerifyTtlHours, parseWelcomeText } from "../env";
+import {
+  parseMaxMessagesPerMinute,
+  parseMuseApiSecret,
+  parseMuseHoldNotice,
+  parseMuseWebhookUrl,
+  parseSupportChatId,
+  parseVerifyTtlHours,
+  parseWelcomeText,
+} from "../env";
 import { insertMessage } from "../store/messages";
-import { getVerificationSettings } from "../store/settings";
-import { isoBefore } from "../store/util";
+import { enqueueReview } from "../store/moderation";
+import { getModerationEnabled, getVerificationSettings, type VerificationSettings } from "../store/settings";
+import { isoBefore, nowIso } from "../store/util";
 import {
   deleteTopicBinding,
   findTopicByUser,
@@ -87,6 +96,8 @@ import {
   markUnverified,
   markUserActive,
   setBanned,
+  updateUserBioCache,
+  USER_BIO_CACHE_TTL_MS,
 } from "../store/users";
 import { createTelegramClient } from "../telegram/client";
 import type { TelegramClient } from "../telegram/types";
@@ -97,9 +108,14 @@ import {
   isTopicGoneError,
   isTopicNotModifiedError,
 } from "./errors";
-import { extractContent, relayContent } from "./content";
+import { extractContent, extractMessageMeta, relayContent, type ContentPayload } from "./content";
 import type { TelegramMessageRef } from "./classify";
-import { evaluateInboundSpam } from "./antispam";
+import {
+  evaluateInboundSpam,
+  parseCachedBio,
+  serializeBioInfo,
+  type SenderBioInfo,
+} from "./antispam";
 
 /**
  * 展示名三级回退：first_name → @username → ID_<user_id>。topic title（建档时
@@ -147,11 +163,266 @@ async function maybeSendWelcome(
  * 模式出题拼 Mini App 页面地址（PUBLIC_BASE_URL 有效时优先，见
  * resolveVerifyOrigin）；缺省（旧调用方 / 测试）仅影响 turnstile 出题。
  */
+/** 供主链直通与 Muse 审批放行共用的入站投递参数 */
+export interface DeliverInboundParams {
+  botId: number;
+  supportChatId: number;
+  user: {
+    id: number;
+    first_name?: string;
+    last_name?: string;
+    username?: string;
+    firstSeenAt: string;
+    isRisk: boolean;
+    displayChanged: boolean;
+  };
+  privateMsgId: number;
+  payload: ContentPayload;
+  settings: VerificationSettings;
+}
+
+export interface DeliverInboundResult {
+  delivered: boolean;
+  threadId?: number;
+  groupMsgId?: number;
+}
+
+/**
+ * 共享投递链（建/重开 topic → 置顶/刷新信息卡 → 中继含关闭/删除自愈 → 写账本 → 高危提醒）：
+ * 正常直通消息与 Muse 审批放行的暂扣消息共用同一条投递链，保证行为 100% 一致。
+ */
+export async function deliverInboundPayload(
+  env: Cloudflare.Env,
+  client: TelegramClient,
+  params: DeliverInboundParams,
+): Promise<DeliverInboundResult> {
+  const { botId, supportChatId, user, privateMsgId, payload, settings } = params;
+
+  let topic = await resolveTopic(env, client, {
+    botId,
+    userId: user.id,
+    supportChatId,
+    title: resolveDisplayName(user),
+  });
+  if (topic === null) return { delivered: false };
+  let currentTopic = topic;
+
+  const pinnedText = () =>
+    formatPinnedInfo({
+      id: user.id,
+      first_name: user.first_name,
+      last_name: user.last_name,
+      username: user.username,
+      firstSeenAt: user.firstSeenAt,
+      verify: settings.verifyEnabled ? "verified" : "disabled",
+      isRisk: user.isRisk,
+      note: currentTopic.note,
+    });
+
+  if (currentTopic.pinned_msg_id === null) {
+    await pinUserCard(env, client, {
+      botId,
+      userId: user.id,
+      supportChatId,
+      threadId: currentTopic.thread_id,
+      text: pinnedText(),
+    });
+  } else if (user.displayChanged) {
+    const edited = await client.editMessageText({
+      chat_id: supportChatId,
+      message_id: currentTopic.pinned_msg_id,
+      text: pinnedText(),
+    });
+    if (!edited.ok) {
+      console.warn(
+        `[inbound] user ${user.id}: 置顶信息刷新失败（best-effort 跳过）：${edited.errorMessage ?? "no detail"}`,
+      );
+    }
+  }
+
+  let relayed = await relayContent(client, payload, {
+    chatId: supportChatId,
+    threadId: currentTopic.thread_id,
+  });
+  if (!relayed.ok && relayed.kind === "retryable") {
+    throw new Error(relayed.errorMessage ?? "relay retryable");
+  }
+
+  if (!relayed.ok && isTopicClosedError(relayed.errorMessage)) {
+    const reopened = await client.reopenForumTopic({
+      chat_id: supportChatId,
+      message_thread_id: currentTopic.thread_id,
+    });
+    if (!reopened.ok && reopened.kind === "retryable") {
+      throw new Error(reopened.errorMessage ?? "reopenForumTopic retryable");
+    }
+    if (!reopened.ok && !isTopicNotModifiedError(reopened.errorMessage)) {
+      if (isTopicGoneError(reopened.errorMessage)) {
+        relayed = { ok: false, kind: "permanent", errorMessage: reopened.errorMessage };
+      } else {
+        console.warn(
+          `[inbound] user ${user.id}: TOPIC_CLOSED 后 reopenForumTopic permanent，保留绑定并丢弃本条：${reopened.errorMessage ?? "no detail"}`,
+        );
+        return { delivered: false, threadId: currentTopic.thread_id };
+      }
+    } else {
+      await markUserActive(env.HODOR_DB, botId, user.id);
+      await reopenTopic(env.HODOR_DB, botId, user.id);
+      relayed = await relayContent(client, payload, {
+        chatId: supportChatId,
+        threadId: currentTopic.thread_id,
+      });
+      if (!relayed.ok && relayed.kind === "retryable") {
+        throw new Error(relayed.errorMessage ?? "reopened relay retryable");
+      }
+    }
+  }
+
+  if (!relayed.ok && isTopicGoneError(relayed.errorMessage)) {
+    const deletedThread = currentTopic.thread_id;
+    await deleteTopicBinding(env.HODOR_DB, botId, user.id);
+    console.warn(
+      `[inbound] user ${user.id}: thread ${deletedThread} 已不存在，回收绑定并为当前消息创建替代 topic`,
+    );
+    const replacement = await resolveTopic(env, client, {
+      botId,
+      userId: user.id,
+      supportChatId,
+      title: resolveDisplayName(user),
+    });
+    if (replacement === null) return { delivered: false };
+    currentTopic = replacement;
+    const replacementCard = await composePinnedText(env.HODOR_DB, botId, user.id);
+    if (replacementCard !== null) {
+      await pinUserCard(env, client, {
+        botId,
+        userId: user.id,
+        supportChatId,
+        threadId: currentTopic.thread_id,
+        text: replacementCard,
+      });
+    }
+    relayed = await relayContent(client, payload, {
+      chatId: supportChatId,
+      threadId: currentTopic.thread_id,
+    });
+    if (!relayed.ok && relayed.kind === "retryable") {
+      throw new Error(relayed.errorMessage ?? "replacement relay retryable");
+    }
+    if (!relayed.ok && isTopicGoneError(relayed.errorMessage)) {
+      await deleteTopicBinding(env.HODOR_DB, botId, user.id);
+      console.warn(
+        `[inbound] user ${user.id}: replacement thread ${currentTopic.thread_id} 也不存在，本条丢弃且不继续重建`,
+      );
+      return { delivered: false };
+    }
+  }
+
+  if (!relayed.ok) {
+    console.warn(
+      `[inbound] user ${user.id}: 中继 permanent，按已处理跳过（消息被丢弃，不写账本）：${relayed.errorMessage ?? "no detail"}`,
+    );
+    return { delivered: false, threadId: currentTopic.thread_id };
+  }
+
+  await insertMessage(env.HODOR_DB, {
+    botId,
+    userId: user.id,
+    threadId: currentTopic.thread_id,
+    direction: "in",
+    groupMsgId: relayed.result.message_id,
+    privateMsgId,
+    contentType: payload.type,
+  });
+
+  if (user.isRisk && (await claimRiskNoticeSlot(env.HODOR_DB, botId, user.id))) {
+    const notice = await client.sendMessage({
+      chat_id: supportChatId,
+      text: formatRiskTopicNotice(resolveDisplayName(user)),
+      message_thread_id: currentTopic.thread_id,
+    });
+    if (!notice.ok) {
+      console.warn(
+        `[inbound] user ${user.id}: 高危提醒发送失败（best-effort 跳过）：${notice.errorMessage ?? "no detail"}`,
+      );
+    }
+  }
+
+  return {
+    delivered: true,
+    threadId: currentTopic.thread_id,
+    groupMsgId: relayed.result.message_id,
+  };
+}
+
+/** best-effort 拉取并缓存用户 Bio 与主页关联频道（仅在启用 Muse 审核且缓存过期时调 getChat） */
+async function resolveSenderBioBestEffort(
+  env: Cloudflare.Env,
+  client: TelegramClient,
+  botId: number,
+  userId: number,
+  cachedBio: string | null,
+  bioFetchedAt: string | null,
+): Promise<SenderBioInfo> {
+  if (bioFetchedAt !== null && bioFetchedAt > isoBefore(USER_BIO_CACHE_TTL_MS)) {
+    return parseCachedBio(cachedBio);
+  }
+  const chat = await client.getChat({ chat_id: userId });
+  if (!chat.ok) {
+    console.warn(
+      `[inbound] user ${userId}: getChat 抓取 Bio 失败（best-effort 回退缓存）：${chat.errorMessage ?? "no detail"}`,
+    );
+    return parseCachedBio(cachedBio);
+  }
+  const info: SenderBioInfo = {
+    ...(chat.result.bio?.trim() ? { bio: chat.result.bio.trim() } : {}),
+    ...(chat.result.personal_chat?.title?.trim()
+      ? { personalChatTitle: chat.result.personal_chat.title.trim() }
+      : {}),
+    ...(chat.result.personal_chat?.username?.trim()
+      ? { personalChatUsername: chat.result.personal_chat.username.trim() }
+      : {}),
+  };
+  await updateUserBioCache(env.HODOR_DB, botId, userId, serializeBioInfo(info));
+  return info;
+}
+
+/** 异步向可选 MUSE_WEBHOOK_URL 发送轻量唤醒通知，绝不阻塞 Telegram Webhook 响应 */
+function notifyMuseWebhook(
+  webhookUrl: string,
+  secret: string,
+  body: Record<string, unknown>,
+  ctx?: ExecutionContext,
+): void {
+  const task = fetch(webhookUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${secret}`,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000),
+  })
+    .then((res) => {
+      if (!res.ok) {
+        console.warn(`[inbound] Muse 唤醒 Webhook 返回 HTTP ${res.status}`);
+      }
+    })
+    .catch((err) => {
+      console.warn("[inbound] Muse 唤醒 Webhook 异常（忽略）：", err);
+    });
+
+  if (ctx) {
+    ctx.waitUntil(task);
+  }
+}
+
 export async function handleInbound(
   env: Cloudflare.Env,
   botId: number,
   message: TelegramMessageRef,
   requestOrigin?: string,
+  ctx?: ExecutionContext,
 ): Promise<void> {
   // 防御：classify 已对 supportChatId===null fail-closed，正常到不了这里；
   // 真到了说明部署配置坏了——按 retryable 处理让 5xx 暴露问题
@@ -245,27 +516,45 @@ export async function handleInbound(
     return;
   }
 
-  /* ---------------- 3.5 反黑灰产广告门（敏感词 + AI 判定，绝不放行） ---------------- */
-  // 隐私保护：如果管理员（你）已经在该话题回复过此人（账本中存在 direction='out' 记录），
-  // 说明已经是正常交流对象，后续不再调用外部 AI（防止对方在聊天中复述你的信息被发给 AI）
+  /* ---------------- 3.5 反黑灰产门（本地敏感词 + Meta Muse A2 暂扣待审） ---------------- */
+  const museSecret = parseMuseApiSecret(env);
+  const museActive = museSecret !== null && (await getModerationEnabled(env.HODOR_DB));
+  // 仅在启用 Muse 审核且用户尚未显式信任时查是否已有管理员回复（省一次 D1 查询，且不影响非 Muse 路径）
   const hasAdminReplied =
-    (await env.HODOR_DB.prepare(
-      "SELECT 1 FROM messages WHERE bot_id = ? AND user_id = ? AND direction = 'out' LIMIT 1",
-    )
-      .bind(botId, from.id)
-      .first()) !== null;
+    museActive && !userState.isTrusted
+      ? (await env.HODOR_DB.prepare(
+          "SELECT 1 FROM messages WHERE bot_id = ? AND user_id = ? AND direction = 'out' LIMIT 1",
+        )
+          .bind(botId, from.id)
+          .first()) !== null
+      : false;
 
+  const isExemptFromMuse = userState.isTrusted || hasAdminReplied;
+
+  // 仅在启用 Muse 审核且用户尚未豁免时拉取 Bio（10 分钟缓存），避免对未启用部署产生额外 API 调用
+  const bioInfo: SenderBioInfo =
+    museActive && !isExemptFromMuse
+      ? await resolveSenderBioBestEffort(
+          env,
+          client,
+          botId,
+          from.id,
+          userState.bio,
+          userState.bioFetchedAt,
+        )
+      : parseCachedBio(userState.bio);
+
+  const messageMeta = extractMessageMeta(message);
   const spamCheckPayload = isStart ? { type: "text" as const, text: "" } : payload;
   const spamResult = await evaluateInboundSpam(env, from, spamCheckPayload, {
-    skipAi: isStart || hasAdminReplied,
+    bioInfo,
+    meta: messageMeta,
   });
   if (spamResult.blocked) {
     console.warn(`[inbound] 反垃圾拦截 user ${from.id}：${spamResult.reason ?? "违规广告"}`);
     if (env.SPAM_AUTO_BAN !== "false") {
       await setBanned(env.HODOR_DB, botId, from.id, true);
     }
-    // 如果该水军此前先用普通问候（如“你好”）骗出过话题，第 2 条开始发广告，
-    // 则自动把其已有话题从客服群彻底删除并清理绑定，确保不留任何垃圾痕迹
     const priorTopic = await findTopicByUser(env.HODOR_DB, botId, from.id);
     if (priorTopic !== null) {
       await client.deleteForumTopic({
@@ -277,192 +566,110 @@ export async function handleInbound(
     return;
   }
 
-  /* ---------------- ④ 主链（三门全过） ---------------- */
-  let topic = await resolveTopic(env, client, {
-    botId,
-    userId: from.id,
-    supportChatId,
-    title: resolveDisplayName(from),
-  });
-  // null = createForumTopic permanent（topic 未建），本条按已处理丢弃
-  if (topic === null) return;
-  let currentTopic = topic;
-
-  /**
-   * 置顶信息正文（昵称用本次消息的最新展示字段 + 库内建档时间）：
-   * 高危 / 备注行接库内真值（快照 isRisk + topic 行 note——新建 topic 的
-   * note 恒 null）；验证行三态：开关关闭恒「未启用」（覆盖真值），开启时
-   * 三门已过恒 ✅（存量置顶由答题 / 降级 / 命令刷新路径同步）。
-   */
-  const pinnedText = () =>
-    formatPinnedInfo({
-      id: from.id,
-      first_name: from.first_name,
-      last_name: from.last_name,
-      username: from.username,
-      firstSeenAt: userState.firstSeenAt,
-      verify: settings.verifyEnabled ? "verified" : "disabled",
-      isRisk: userState.isRisk,
-      note: currentTopic.note,
-    });
-
-  /* ---------------- 4a / 4b：用户信息置顶 ---------------- */
-  if (currentTopic.pinned_msg_id === null) {
-    await pinUserCard(env, client, {
+  // 路线 A2：Muse 接管期间，未信任陌生用户的消息先暂扣进 D1 moderation_queue，不建话题不污染客服群
+  if (museActive && !isExemptFromMuse) {
+    if (isStart) {
+      await maybeSendWelcome(env, client, botId, from.id);
+      return;
+    }
+    const enqueued = await enqueueReview(env.HODOR_DB, {
       botId,
       userId: from.id,
-      supportChatId,
-      threadId: currentTopic.thread_id,
-      text: pinnedText(),
+      privateMsgId: message.message_id,
+      contentType: payload.type,
+      payloadJson: JSON.stringify(payload),
+      metaJson: JSON.stringify({ ...messageMeta, bioInfo }),
     });
-  } else if (userState.displayChanged) {
-    // 4b 昵称变更刷新：best-effort——两种失败都只 warn，下次变更再试
-    const edited = await client.editMessageText({
-      chat_id: supportChatId,
-      message_id: currentTopic.pinned_msg_id,
-      text: pinnedText(),
-    });
-    if (!edited.ok) {
-      console.warn(
-        `[inbound] user ${from.id}: 置顶信息刷新失败（best-effort 跳过）：${edited.errorMessage ?? "no detail"}`,
+
+    const holdNotice = parseMuseHoldNotice(env);
+    if (holdNotice !== null && (await claimNoticeSlot(env.HODOR_DB, botId, from.id))) {
+      const sent = await client.sendMessage({ chat_id: from.id, text: holdNotice });
+      if (!sent.ok) {
+        console.warn(
+          `[inbound] user ${from.id}: 暂扣提示发送失败（best-effort 跳过）：${sent.errorMessage ?? "no detail"}`,
+        );
+      }
+    }
+
+    const webhookUrl = parseMuseWebhookUrl(env);
+    if (webhookUrl !== null && museSecret !== null && enqueued.created) {
+      notifyMuseWebhook(
+        webhookUrl,
+        museSecret,
+        {
+          event: "moderation.pending",
+          review_id: enqueued.id,
+          user_id: from.id,
+          content_type: payload.type,
+          has_external_signal: messageMeta.hasExternalSignal,
+          created_at: nowIso(),
+        },
+        ctx,
       );
     }
+    return;
   }
 
-  /* ---------------- 5. 欢迎语（仅 isStart 可达——新用户一律先落验证门） ---------------- */
+  /* ---------------- ④ 主链（三门全过且豁免/未开暂扣） ---------------- */
   if (isStart) {
-    await maybeSendWelcome(env, client, botId, from.id);
-  }
-
-  /* ---------------- 6. 中继（/start 短路；其余 per-type send 干净渲染） ---------------- */
-  // isStartCommand 命中的所有变体（/start、/start@bot、/start payload）是纯入口 /
-  // 控制命令而非对话内容：新 topic 出现 + 置顶即首联信号，不把 start 文本刷进
-  // topic；payload 变体无深链场景，一并跳过。
-  // 短路 = 静默完成（update 照常 processed），中继与账本（第 7 步）都不执行。
-  if (isStart) return;
-
-  let relayed = await relayContent(client, payload, {
-    chatId: supportChatId,
-    threadId: currentTopic.thread_id,
-  });
-  if (!relayed.ok && relayed.kind === "retryable") {
-    throw new Error(relayed.errorMessage ?? "relay retryable");
-  }
-
-  // 若 native close service update 尚未到达 / DB 状态落后，closed topic 的
-  // TOPIC_CLOSED permanent 仍按「关闭」处理（绝不删除 binding）：显式重开后
-  // 把同一条当前消息重试一次。Telegram 官方定义 closed topic 不接受消息，
-  // 所以回访恢复是 Hodor 调 reopenForumTopic 的受控行为。
-  if (!relayed.ok && isTopicClosedError(relayed.errorMessage)) {
-    const reopened = await client.reopenForumTopic({
-      chat_id: supportChatId,
-      message_thread_id: currentTopic.thread_id,
-    });
-    if (!reopened.ok && reopened.kind === "retryable") {
-      throw new Error(reopened.errorMessage ?? "reopenForumTopic retryable");
-    }
-    if (!reopened.ok && !isTopicNotModifiedError(reopened.errorMessage)) {
-      if (isTopicGoneError(reopened.errorMessage)) {
-        relayed = { ok: false, kind: "permanent", errorMessage: reopened.errorMessage };
-      } else {
-        console.warn(
-          `[inbound] user ${from.id}: TOPIC_CLOSED 后 reopenForumTopic permanent，保留绑定并丢弃本条：${reopened.errorMessage ?? "no detail"}`,
-        );
-        return;
-      }
-    } else {
-      await markUserActive(env.HODOR_DB, botId, from.id);
-      await reopenTopic(env.HODOR_DB, botId, from.id);
-      relayed = await relayContent(client, payload, {
-        chatId: supportChatId,
-        threadId: currentTopic.thread_id,
-      });
-      if (!relayed.ok && relayed.kind === "retryable") {
-        throw new Error(relayed.errorMessage ?? "reopened relay retryable");
-      }
-    }
-  }
-
-  if (!relayed.ok && isTopicGoneError(relayed.errorMessage)) {
-    // 原生删除自愈：回收死映射、建替代 topic，并把同一 payload 重发一次；
-    // 当前消息尽量保留。note 随旧映射丢失，历史账本保留。
-    const deletedThread = currentTopic.thread_id;
-    await deleteTopicBinding(env.HODOR_DB, botId, from.id);
-    console.warn(
-      `[inbound] user ${from.id}: thread ${deletedThread} 已不存在，回收绑定并为当前消息创建替代 topic`,
-    );
-    const replacement = await resolveTopic(env, client, {
+    let topic = await resolveTopic(env, client, {
       botId,
       userId: from.id,
       supportChatId,
       title: resolveDisplayName(from),
     });
-    if (replacement === null) return;
-    currentTopic = replacement;
-    const replacementCard = await composePinnedText(env.HODOR_DB, botId, from.id);
-    if (replacementCard !== null) {
+    if (topic === null) return;
+    const pinnedText = () =>
+      formatPinnedInfo({
+        id: from.id,
+        first_name: from.first_name,
+        last_name: from.last_name,
+        username: from.username,
+        firstSeenAt: userState.firstSeenAt,
+        verify: settings.verifyEnabled ? "verified" : "disabled",
+        isRisk: userState.isRisk,
+        note: topic.note,
+      });
+    if (topic.pinned_msg_id === null) {
       await pinUserCard(env, client, {
         botId,
         userId: from.id,
         supportChatId,
-        threadId: currentTopic.thread_id,
-        text: replacementCard,
+        threadId: topic.thread_id,
+        text: pinnedText(),
       });
+    } else if (userState.displayChanged) {
+      const edited = await client.editMessageText({
+        chat_id: supportChatId,
+        message_id: topic.pinned_msg_id,
+        text: pinnedText(),
+      });
+      if (!edited.ok) {
+        console.warn(
+          `[inbound] user ${from.id}: 置顶信息刷新失败（best-effort 跳过）：${edited.errorMessage ?? "no detail"}`,
+        );
+      }
     }
-    relayed = await relayContent(client, payload, {
-      chatId: supportChatId,
-      threadId: currentTopic.thread_id,
-    });
-    if (!relayed.ok && relayed.kind === "retryable") {
-      throw new Error(relayed.errorMessage ?? "replacement relay retryable");
-    }
-    if (!relayed.ok && isTopicGoneError(relayed.errorMessage)) {
-      await deleteTopicBinding(env.HODOR_DB, botId, from.id);
-      console.warn(
-        `[inbound] user ${from.id}: replacement thread ${currentTopic.thread_id} 也不存在，本条丢弃且不继续重建`,
-      );
-      return;
-    }
-  }
-  if (!relayed.ok) {
-    // 其余 permanent 不是可确认的 close/delete 事件：保留绑定并警告，不写账本。
-    console.warn(
-      `[inbound] user ${from.id}: 中继 permanent，按已处理跳过（消息被丢弃，不写账本）：${relayed.errorMessage ?? "no detail"}`,
-    );
+    await maybeSendWelcome(env, client, botId, from.id);
     return;
   }
 
-  /* ---------------- 7. 账本（失败原样抛 → 重推可能重发一次中继） ---------------- */
-  await insertMessage(env.HODOR_DB, {
+  await deliverInboundPayload(env, client, {
     botId,
-    userId: from.id,
-    threadId: currentTopic.thread_id,
-    direction: "in",
-    groupMsgId: relayed.result.message_id,
+    supportChatId,
+    user: {
+      id: from.id,
+      first_name: from.first_name,
+      last_name: from.last_name,
+      username: from.username,
+      firstSeenAt: userState.firstSeenAt,
+      isRisk: userState.isRisk,
+      displayChanged: userState.displayChanged,
+    },
     privateMsgId: message.message_id,
-    contentType: payload.type,
+    payload,
+    settings,
   });
-
-  /* ------------- 8. 高危 24h 一次性提醒（账本后附着物，完全 best-effort） ------------- */
-  // 排序：中继 / 账本是主链，治理提醒是附着物——放最后，两种
-  // 失败均 warn 吞，绝不抛（提醒 429 → 整条重推 → 用户消息重发的放大面为零）；
-  // /start 短路在第 6 步已 return，本提醒只附着在成功中继 + 账本之后。
-  // claimRiskNoticeSlot 原子裁决（WHERE 带 is_risk=1）：24h 窗口内仅一条，
-  // /risk 重新标记后窗口重置（setter 已清 risk_notice_at）。slot 已耗而
-  // 发送失败时本轮提醒丢失，24h 后由下一条消息补上（已接受语义）。
-  // 提醒是系统消息：不入 messages 账本。
-  if (userState.isRisk && (await claimRiskNoticeSlot(env.HODOR_DB, botId, from.id))) {
-    const notice = await client.sendMessage({
-      chat_id: supportChatId,
-      text: formatRiskTopicNotice(resolveDisplayName(from)),
-      message_thread_id: currentTopic.thread_id,
-    });
-    if (!notice.ok) {
-      console.warn(
-        `[inbound] user ${from.id}: 高危提醒发送失败（best-effort 跳过）：${notice.errorMessage ?? "no detail"}`,
-      );
-    }
-  }
 }
 
 /** 竞态清理的上下文（createTopic 主流程 + 失败路径共用） */

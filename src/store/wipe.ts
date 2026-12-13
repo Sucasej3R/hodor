@@ -25,6 +25,7 @@ export async function deleteUserData(
     db.prepare("DELETE FROM topics WHERE bot_id = ? AND user_id = ? AND thread_id = ?").bind(botId, userId, threadId),
     db.prepare("DELETE FROM users WHERE bot_id = ? AND user_id = ?").bind(botId, userId),
     db.prepare("DELETE FROM delete_confirmations WHERE bot_id = ? AND user_id = ?").bind(botId, userId),
+    db.prepare("DELETE FROM moderation_queue WHERE bot_id = ? AND user_id = ?").bind(botId, userId),
   ]);
 }
 
@@ -48,4 +49,5 @@ export async function wipeAllUserData(db: D1Database): Promise<void> {
   // 循环在下一位收件人前停止，但已进入 Telegram 的单条请求无法撤回。General 公告
   // 与控制消息保留在 Telegram 历史中，作为唯一广播历史）
   await db.prepare("DELETE FROM broadcasts").run();
+  await db.prepare("DELETE FROM moderation_queue").run();
 }

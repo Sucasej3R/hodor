@@ -8,8 +8,8 @@ beforeAll(async () => {
   await applyD1Migrations(env.HODOR_DB, env.TEST_MIGRATIONS);
 });
 
-describe("schema: 八表齐备", () => {
- it("sqlite_master 恰好包含八张业务表", async () => {
+describe("schema: 九表齐备", () => {
+ it("sqlite_master 恰好包含九张业务表", async () => {
     const { results } = await env.HODOR_DB.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table'" +
  // 排除内部表：sqlite_%（SQLite 内部）、d1_migrations（wrangler 迁移台账）、
@@ -22,6 +22,7 @@ describe("schema: 八表齐备", () => {
       "broadcasts",
       "delete_confirmations",
       "messages",
+      "moderation_queue",
       "processed_updates",
       "settings",
       "topics",
@@ -209,5 +210,43 @@ describe("schema: broadcasts 约束（迁移 0005）", () => {
  //（105 已同时占用两份名额）
     await insert(106, 5006, "sending");
     await insert(106, 5007, "preparing");
+  });
+});
+
+describe("schema: moderation_queue 与 users 信任/简介列（迁移 0007）", () => {
+  it("users.is_trusted 默认 0、非法值被拒；bio / bio_fetched_at 可空", async () => {
+    await env.HODOR_DB.prepare("INSERT INTO users (bot_id, user_id) VALUES (7, 701)").run();
+    const row = await env.HODOR_DB.prepare(
+      "SELECT is_trusted, bio, bio_fetched_at FROM users WHERE bot_id = 7 AND user_id = 701",
+    ).first<{ is_trusted: number; bio: string | null; bio_fetched_at: string | null }>();
+    expect(row).toEqual({ is_trusted: 0, bio: null, bio_fetched_at: null });
+
+    await expect(
+      env.HODOR_DB.prepare("UPDATE users SET is_trusted = 2 WHERE bot_id = 7 AND user_id = 701").run(),
+    ).rejects.toThrow();
+  });
+
+  it("moderation_queue status 四态 CHECK 生效且 (bot_id, user_id, private_msg_id) 唯一", async () => {
+    for (const [i, status] of ["pending", "approved", "spam", "rejected"].entries()) {
+      await env.HODOR_DB.prepare(
+        `INSERT INTO moderation_queue (bot_id, user_id, private_msg_id, payload_json, status)
+         VALUES (7, 701, ?, '{"type":"text","text":"hi"}', ?)`,
+      )
+        .bind(1000 + i, status)
+        .run();
+    }
+    await expect(
+      env.HODOR_DB.prepare(
+        `INSERT INTO moderation_queue (bot_id, user_id, private_msg_id, payload_json, status)
+         VALUES (7, 701, 2000, '{"type":"text","text":"hi"}', 'bogus')`,
+      ).run(),
+    ).rejects.toThrow();
+
+    await expect(
+      env.HODOR_DB.prepare(
+        `INSERT INTO moderation_queue (bot_id, user_id, private_msg_id, payload_json, status)
+         VALUES (7, 701, 1000, '{"type":"text","text":"dup"}', 'pending')`,
+      ).run(),
+    ).rejects.toThrow();
   });
 });

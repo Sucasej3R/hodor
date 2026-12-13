@@ -1,18 +1,26 @@
 /**
- * 入站反垃圾管线（敏感词屏蔽 + AI 黑灰产/广告智能识别）：
+ * 入站反垃圾本地防线（0ms 关键词 / 正则过滤）：
  *
- * 设计目标：
- * 1. 一旦识别为黑灰产 / 推广引流 / 商业广告，直接拦截（blocked: true），绝不放行、绝不让客服看到。
- * 2. 全字段扫描：同时检测发送者昵称（first_name / last_name / username）与消息正文（text / 媒体 caption）。
- * 3. 防混淆归一化：全角转半角（NFKC）、去零宽字符、去拆字间隔符（如「跑_分」「兼 职」）。
- * 4. 双源词库：内置 Telegram 黑灰产高频预设词库 + 环境变量 SPAM_KEYWORDS + D1 settings 动态词库（支持 /kwadd 命令管理）。
- * 5. AI 判定：支持任意 OpenAI 兼容接口（DeepSeek / 硅基流动 / OpenAI / Gemini 等），异常或超时时 fail-open 避免卡死正常消息。
+ * 语义审核已交由 Meta Muse（路线 A2，见 pipeline/moderation.ts 与 routes/muse.ts）；
+ * 本模块保留为第 0 层本地零延迟秒杀防线：
+ * 1. 全字段扫描：发送者昵称（first_name / last_name / username）、个人简介（Bio）、
+ *    主页关联频道（personal_chat）、消息正文/caption、隐藏超链（text_link）及转发来源。
+ * 2. 防混淆归一化：全角转半角（NFKC）、去零宽字符、去拆字间隔符（如「跑_分」「兼 职」）。
+ * 3. 三源词库：内置 Telegram 黑灰产高频词库 + 环境变量 SPAM_KEYWORDS + D1 settings 动态词库
+ *    （管理员可通过 /kwadd 或 Muse 通过 manage_spam_keywords 工具动态追加）。
  */
-import type { ContentPayload } from "./content";
+import type { ContentPayload, MessageMeta } from "./content";
 
 export interface SpamCheckResult {
   blocked: boolean;
   reason?: string;
+}
+
+/** 通过 getChat 获取的用户资料扩展信息（缓存于 users.bio JSON 列） */
+export interface SenderBioInfo {
+  bio?: string;
+  personalChatTitle?: string;
+  personalChatUsername?: string;
 }
 
 const SETTINGS_KEYWORDS_KEY = "spam_keywords";
@@ -116,6 +124,38 @@ export function normalizeForMatch(input: string): string {
     .toLowerCase();
 }
 
+/** 序列化 SenderBioInfo 存入 users.bio */
+export function serializeBioInfo(info: SenderBioInfo): string {
+  return JSON.stringify({
+    ...(info.bio ? { bio: info.bio } : {}),
+    ...(info.personalChatTitle ? { personalChatTitle: info.personalChatTitle } : {}),
+    ...(info.personalChatUsername ? { personalChatUsername: info.personalChatUsername } : {}),
+  });
+}
+
+/** 安全反序列化 users.bio（兼容纯文本与 JSON） */
+export function parseCachedBio(raw: string | null | undefined): SenderBioInfo {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null) {
+      const rec = parsed as Record<string, unknown>;
+      return {
+        ...(typeof rec.bio === "string" && rec.bio.trim() ? { bio: rec.bio.trim() } : {}),
+        ...(typeof rec.personalChatTitle === "string" && rec.personalChatTitle.trim()
+          ? { personalChatTitle: rec.personalChatTitle.trim() }
+          : {}),
+        ...(typeof rec.personalChatUsername === "string" && rec.personalChatUsername.trim()
+          ? { personalChatUsername: rec.personalChatUsername.trim() }
+          : {}),
+      };
+    }
+  } catch {
+    return { bio: raw.trim() };
+  }
+  return {};
+}
+
 /**
  * 读取 D1 数据库 settings 表中动态配置的敏感词
  */
@@ -137,7 +177,7 @@ export async function getDbSpamKeywords(db: D1Database): Promise<string[]> {
 }
 
 /**
- * 更新 D1 数据库 settings 表中的动态敏感词（供管理命令 /kwadd /kwdel /kwclear 使用）
+ * 更新 D1 数据库 settings 表中的动态敏感词（供管理命令 /kwadd /kwdel /kwclear 与 Muse 工具共用）
  */
 export async function updateDbSpamKeywords(
   db: D1Database,
@@ -211,108 +251,35 @@ export function matchSpamKeyword(rawText: string, keywords: readonly string[]): 
 }
 
 /**
- * 调用 OpenAI 兼容接口（DeepSeek / 硅基流动 / OpenAI / Gemini 等）判定是否为黑灰产或广告
- */
-async function detectSpamWithAI(
-  env: Cloudflare.Env,
-  senderProfile: string,
-  messageContent: string,
-): Promise<SpamCheckResult> {
-  const apiKey = env.AI_API_KEY?.trim();
-  if (!apiKey) return { blocked: false };
-
-  const baseUrl = (env.AI_BASE_URL?.trim() || "https://api.deepseek.com/v1").replace(/\/+$/, "");
-  const model = env.AI_MODEL?.trim() || "deepseek-chat";
-
-  const systemPrompt = `你是一个严格的 Telegram 私聊反垃圾与黑灰产拦截器。
-请判断以下用户的「昵称/用户名」及「消息内容」是否属于以下任意一类：
-1. 黑灰产广告（跑分、洗钱、白资黑资、USDT/TRX换汇承兑、买卖银行卡/四件套/对公户、查档开盒、社工库、盗U木马）
-2. 营销推广与灰产工具（Telegram代发、群发、强拉、炒群、买号/协议号/直登号、接码、短信轰炸）
-3. 色情招嫖（外围、修车、同城约、空降、资源群、裸聊）
-4. 博彩与诈骗（兼职刷单、日结、博彩、百家乐、体育盘口、杀猪盘引流）
-5. 诱导看简介/看主页/加群的商业推销或垃圾广告
-
-判断原则：
-- 一旦识别属于上述垃圾广告或黑灰产（哪怕是隐晦谐音、试探性黑话、或昵称带广告），必须判定为拦截（"spam": true）。
-- 正常的日常问候（如“你好”、“在吗”）、正常技术/生活/业务咨询判定为放行（"spam": false）。
-
-请严格只输出 JSON 格式，不要输出任何额外文字：
-{"spam": true或false, "reason": "简短原因"}`;
-
-  try {
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0,
-        max_tokens: 80,
-        messages: [
-          { role: "system", content: systemPrompt },
-          {
-            role: "user",
-            content: `发送者资料：${senderProfile}\n消息内容：${messageContent.slice(0, 1000)}`,
-          },
-        ],
-      }),
-      signal: AbortSignal.timeout(5000),
-    });
-
-    if (!response.ok) {
-      console.warn(`[antispam] AI 接口响应非 200 (${response.status})，放行处理`);
-      return { blocked: false };
-    }
-
-    const data = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const rawContent = data.choices?.[0]?.message?.content?.trim() ?? "";
-    const jsonMatch = rawContent.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return { blocked: false };
-
-    const parsed = JSON.parse(jsonMatch[0]) as { spam?: boolean; reason?: string };
-    if (parsed.spam === true) {
-      return {
-        blocked: true,
-        reason: `AI 判定黑灰产/广告（${parsed.reason ?? "违规内容"}）`,
-      };
-    }
-    return { blocked: false };
-  } catch (err) {
-    console.warn("[antispam] AI 判定超时或网络异常，fail-open 放行：", err);
-    return { blocked: false };
-  }
-}
-
-/**
- * 入站反垃圾总入口：先跑敏感词，未命中再跑 AI
- *
- * 隐私安全边界：
- * - 仅接收「陌生来信者」的显示昵称与当前单条文本，绝不读取、绝不携带管理员（你）的 ID、昵称、发言记录、Bot Token 或客服群信息。
- * - 当 skipAi=true（例如管理员已回复过该用户，进入熟人对话阶段）时，完全跳过外部 AI 调用，防止对方在对话中复述你的话被发往 AI。
+ * 第 0 层本地反垃圾检测：100% 在 Worker 内存内零外部调用完成，覆盖昵称、Bio、关联频道、
+ * 正文/caption、隐藏超链与转发来源。未命中则交由后续 Muse A2 暂扣队列深度审阅。
  */
 export async function evaluateInboundSpam(
   env: Cloudflare.Env,
   from: { id: number; first_name?: string; last_name?: string; username?: string },
   payload: ContentPayload,
-  options: { skipAi?: boolean } = {},
+  extra: { bioInfo?: SenderBioInfo; meta?: MessageMeta } = {},
 ): Promise<SpamCheckResult> {
-  const senderProfile = [
-    from.first_name?.trim(),
-    from.last_name?.trim(),
-  ]
+  const senderProfile = [from.first_name?.trim(), from.last_name?.trim()]
     .filter(Boolean)
     .join(" ");
 
   const messageText = (payload.text ?? payload.caption ?? "").trim();
-  const fullScanText = `${senderProfile}\n${from.username ?? ""}\n${messageText}`.trim();
+  const segments = [
+    senderProfile,
+    from.username ?? "",
+    extra.bioInfo?.bio ?? "",
+    extra.bioInfo?.personalChatTitle ?? "",
+    extra.bioInfo?.personalChatUsername ?? "",
+    messageText,
+    ...(extra.meta?.urls ?? []),
+    ...(extra.meta?.mentions ?? []),
+    extra.meta?.forwardSource ?? "",
+  ].filter((part) => part.trim() !== "");
 
+  const fullScanText = segments.join("\n");
   if (!fullScanText) return { blocked: false };
 
-  // 1. 本地敏感词检测（100% 在你自己的 Cloudflare Worker 内存里完成，零外部网络请求）
   const keywords = await getAllActiveKeywords(env);
   const hit = matchSpamKeyword(fullScanText, keywords);
   if (hit !== null) {
@@ -320,11 +287,6 @@ export async function evaluateInboundSpam(
       blocked: true,
       reason: `命中敏感词「${hit}」`,
     };
-  }
-
-  // 2. AI 智能识别（仅当未跳过 AI、配置了 AI_API_KEY 且有文本/昵称时）
-  if (!options.skipAi && (messageText.length > 0 || senderProfile.length > 0)) {
-    return detectSpamWithAI(env, senderProfile, messageText || "（纯媒体消息，无文字）");
   }
 
   return { blocked: false };

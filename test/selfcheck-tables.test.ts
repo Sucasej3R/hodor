@@ -44,6 +44,7 @@ describe("/selfcheck 数据库检查", () => {
         "数据库缺表：bots（迁移可能未执行，请在构建日志确认 migrations 步骤）",
         "数据库缺表：delete_confirmations（迁移可能未执行，请在构建日志确认 migrations 步骤）",
         "数据库缺表：broadcasts（迁移可能未执行，请在构建日志确认 migrations 步骤）",
+        "数据库缺表：moderation_queue（迁移可能未执行，请在构建日志确认 migrations 步骤）",
       ],
     });
   });

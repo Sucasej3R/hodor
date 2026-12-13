@@ -40,12 +40,12 @@ declare global {
       SPAM_PRESET_ENABLED?: string;
       /** 【选填 Var】识别为黑灰产/广告后是否自动拉黑封禁用户，默认 true；填 false 仅静默丢弃不封禁 */
       SPAM_AUTO_BAN?: string;
-      /** 【选填 Secret】AI 接口密钥（支持 DeepSeek / 硅基流动 / OpenAI 等兼容接口）；不填则仅启用敏感词拦截 */
-      AI_API_KEY?: string;
-      /** 【选填 Var】AI 接口 Base URL，缺省 https://api.deepseek.com/v1 */
-      AI_BASE_URL?: string;
-      /** 【选填 Var】AI 模型名称，缺省 deepseek-chat */
-      AI_MODEL?: string;
+      /** 【选填 Secret】Meta Muse 接管反广告鉴权密钥（Bearer Token）；配置后自动开启 /mcp、/api/muse/* 及 A2 暂扣待审模式 */
+      MUSE_API_SECRET?: string;
+      /** 【选填 Var】可选的 Muse 实时唤醒 Webhook 地址（HTTPS）；新消息进入待审队列时异步 POST 通知，不阻塞 Telegram Webhook */
+      MUSE_WEBHOOK_URL?: string;
+      /** 【选填 Var】新消息被 A2 暂扣等待 Muse 审核时发给用户的提示语（支持 \n 换行）；不填则静默暂扣 */
+      MUSE_HOLD_NOTICE?: string;
     }
   }
 }

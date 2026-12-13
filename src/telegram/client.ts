@@ -33,6 +33,8 @@ import type {
   EditMessageTextParams,
   ForwardMessageParams,
   ForwardMessageResult,
+  GetChatParams,
+  GetFileParams,
   MessageIdResult,
   PinChatMessageParams,
   ReopenForumTopicParams,
@@ -48,7 +50,10 @@ import type {
   SetMyCommandsParams,
   SetWebhookParams,
   TelegramBotUser,
+  TelegramChatInfo,
   TelegramClient,
+  TelegramDownloadedFile,
+  TelegramFileInfo,
   TelegramResult,
   WebhookInfo,
 } from "./types";
@@ -56,7 +61,23 @@ import type {
 /** 429 时允许原地（sleep 后）重试的 retry_after 上限（秒） */
 const IMMEDIATE_RETRY_MAX_SECONDS = 3;
 
+/** downloadFile 默认体积上限：4 MiB（防止大图撑爆 Worker 内存） */
+const DEFAULT_MAX_FILE_BYTES = 4 * 1024 * 1024;
+
 const API_ORIGIN = "https://api.telegram.org";
+
+function inferMimeType(filePath: string, headerType: string | null): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  const normalizedHeader = headerType?.split(";")[0]?.trim().toLowerCase();
+  if (normalizedHeader && normalizedHeader !== "application/octet-stream") {
+    return normalizedHeader;
+  }
+  return "application/octet-stream";
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -206,6 +227,77 @@ export function createTelegramClient(token: string): TelegramClient {
     // 恰一次、绝不两次）——「单次调用不重试」由自检层保证：失败（retryable /
     // permanent 均同）只落 failed 文案，绝不再次调用
     getWebhookInfo: () => request<WebhookInfo>("getWebhookInfo", {}),
+    getChat: (params: GetChatParams) => request<TelegramChatInfo>("getChat", { ...params }),
+    getFile: (params: GetFileParams) => request<TelegramFileInfo>("getFile", { ...params }),
+    downloadFile: async (
+      filePath: string,
+      maxBytes = DEFAULT_MAX_FILE_BYTES,
+    ): Promise<TelegramResult<TelegramDownloadedFile>> => {
+      const cleaned = filePath.trim();
+      if (!cleaned || cleaned.startsWith("/") || cleaned.includes("..")) {
+        return {
+          ok: false,
+          kind: "permanent",
+          errorCode: 400,
+          errorMessage: "downloadFile invalid filePath",
+        };
+      }
+      let response: Response;
+      try {
+        response = await fetch(`${API_ORIGIN}/file/bot${token}/${cleaned}`, { method: "GET" });
+      } catch {
+        return { ok: false, kind: "retryable", errorMessage: "downloadFile network error" };
+      }
+      if (response.status >= 500 || response.status === 429) {
+        return {
+          ok: false,
+          kind: "retryable",
+          errorMessage: `downloadFile HTTP ${response.status}`,
+        };
+      }
+      if (!response.ok) {
+        return {
+          ok: false,
+          kind: "permanent",
+          errorCode: response.status,
+          errorMessage: `downloadFile HTTP ${response.status}`,
+        };
+      }
+      const contentLengthHeader = response.headers.get("content-length");
+      if (contentLengthHeader !== null) {
+        const declaredSize = Number(contentLengthHeader);
+        if (Number.isFinite(declaredSize) && declaredSize > maxBytes) {
+          return {
+            ok: false,
+            kind: "permanent",
+            errorCode: 413,
+            errorMessage: `downloadFile exceeds limit (${declaredSize} > ${maxBytes})`,
+          };
+        }
+      }
+      let buffer: ArrayBuffer;
+      try {
+        buffer = await response.arrayBuffer();
+      } catch {
+        return { ok: false, kind: "retryable", errorMessage: "downloadFile stream read error" };
+      }
+      if (buffer.byteLength > maxBytes) {
+        return {
+          ok: false,
+          kind: "permanent",
+          errorCode: 413,
+          errorMessage: `downloadFile exceeds limit (${buffer.byteLength} > ${maxBytes})`,
+        };
+      }
+      return {
+        ok: true,
+        result: {
+          bytes: new Uint8Array(buffer),
+          contentType: inferMimeType(cleaned, response.headers.get("content-type")),
+          filePath: cleaned,
+        },
+      };
+    },
     sendMessage: (params: SendMessageParams) =>
       request<SendMessageResult>("sendMessage", { ...params }),
     forwardMessage: (params: ForwardMessageParams) =>

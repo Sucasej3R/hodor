@@ -35,7 +35,8 @@ SELECT
   (SELECT COUNT(*) FROM messages WHERE date(created_at) = date('now')) AS [今日消息数UTC],
   (SELECT COUNT(*) FROM processed_updates WHERE status = 'failed')    AS [失败update数],
   (SELECT COUNT(*) FROM broadcasts WHERE status IN ('preparing','pending','sending'))
-                                                                      AS [活跃广播数];
+                                                                      AS [活跃广播数],
+  (SELECT COUNT(*) FROM moderation_queue WHERE status = 'pending')    AS [待审消息数];
 
 -- ----------------------------------------------------------------------------
 -- 二、用户
@@ -240,6 +241,7 @@ DELETE FROM messages            WHERE user_id = 123456789;
 DELETE FROM topics              WHERE user_id = 123456789;
 DELETE FROM users               WHERE user_id = 123456789;
 DELETE FROM delete_confirmations WHERE user_id = 123456789;
+DELETE FROM moderation_queue    WHERE user_id = 123456789;
 
 -- 9.3 全清（/wipealldata 的数据库面）
 -- 警告：全表 DELETE（无 WHERE），无确认步骤，粘贴执行立即生效；日常优先用
@@ -255,3 +257,4 @@ DELETE FROM topics;
 DELETE FROM users;
 DELETE FROM delete_confirmations;
 DELETE FROM broadcasts;
+DELETE FROM moderation_queue;

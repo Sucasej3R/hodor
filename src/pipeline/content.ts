@@ -114,6 +114,157 @@ export function extractContent(message: TelegramMessageRef): ContentPayload | nu
   return null;
 }
 
+/** 消息风控元数据：隐藏超链、提及与转发来源（供本地关键词扫描与 Muse 审核使用） */
+export interface MessageMeta {
+  urls: string[];
+  mentions: string[];
+  forwardSource?: string;
+  hasExternalSignal: boolean;
+}
+
+const VALID_CONTENT_TYPES: ReadonlySet<string> = new Set([
+  "text",
+  "photo",
+  "video",
+  "voice",
+  "audio",
+  "document",
+  "sticker",
+  "animation",
+]);
+
+function collectEntities(rawEntities: unknown, sourceText: string, urls: Set<string>, mentions: Set<string>): void {
+  if (!Array.isArray(rawEntities)) return;
+  for (const item of rawEntities) {
+    if (!isRecord(item)) continue;
+    const type = item.type;
+    if (type === "text_link" && typeof item.url === "string" && item.url.trim() !== "") {
+      urls.add(item.url.trim());
+      continue;
+    }
+    const offset = typeof item.offset === "number" ? item.offset : -1;
+    const length = typeof item.length === "number" ? item.length : 0;
+    if (offset < 0 || length <= 0 || offset + length > sourceText.length) continue;
+    const slice = sourceText.slice(offset, offset + length).trim();
+    if (!slice) continue;
+    if (type === "url") urls.add(slice);
+    if (type === "mention") mentions.add(slice);
+  }
+}
+
+function formatChatSource(chat: unknown): string | undefined {
+  if (!isRecord(chat)) return undefined;
+  const title = typeof chat.title === "string" && chat.title.trim() ? chat.title.trim() : undefined;
+  const username =
+    typeof chat.username === "string" && chat.username.trim()
+      ? `@${chat.username.trim().replace(/^@/, "")}`
+      : undefined;
+  const parts = [title, username].filter((x): x is string => Boolean(x));
+  return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
+function formatUserSource(user: unknown): string | undefined {
+  if (!isRecord(user)) return undefined;
+  const name = [
+    typeof user.first_name === "string" ? user.first_name.trim() : "",
+    typeof user.last_name === "string" ? user.last_name.trim() : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const username =
+    typeof user.username === "string" && user.username.trim()
+      ? `@${user.username.trim().replace(/^@/, "")}`
+      : undefined;
+  const parts = [name || undefined, username].filter((x): x is string => Boolean(x));
+  return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
+function extractForwardSource(message: TelegramMessageRef): string | undefined {
+  if (isRecord(message.forward_origin)) {
+    const origin = message.forward_origin;
+    if (origin.type === "channel") {
+      const s = formatChatSource(origin.chat);
+      return s ? `channel:${s}` : "channel";
+    }
+    if (origin.type === "chat") {
+      const s = formatChatSource(origin.sender_chat);
+      return s ? `chat:${s}` : "chat";
+    }
+    if (origin.type === "user") {
+      const s = formatUserSource(origin.sender_user);
+      return s ? `user:${s}` : "user";
+    }
+    if (origin.type === "hidden_user") {
+      const hidden =
+        typeof origin.sender_user_name === "string" && origin.sender_user_name.trim()
+          ? origin.sender_user_name.trim()
+          : "hidden";
+      return `hidden_user:${hidden}`;
+    }
+  }
+  const legacyChat = formatChatSource(message.forward_from_chat);
+  if (legacyChat) return `chat:${legacyChat}`;
+  const legacyUser = formatUserSource(message.forward_from);
+  if (legacyUser) return `user:${legacyUser}`;
+  if (typeof message.forward_sender_name === "string" && message.forward_sender_name.trim()) {
+    return `hidden_user:${message.forward_sender_name.trim()}`;
+  }
+  return undefined;
+}
+
+/**
+ * 从入站 message 抽取链接、@提及与转发来源（纯函数、永不抛错）。
+ */
+export function extractMessageMeta(message: TelegramMessageRef): MessageMeta {
+  const urls = new Set<string>();
+  const mentions = new Set<string>();
+  const text = nonEmptyText(message.text) ?? "";
+  const caption = nonEmptyText(message.caption) ?? "";
+
+  collectEntities(message.entities, text, urls, mentions);
+  collectEntities(message.caption_entities, caption, urls, mentions);
+
+  const combined = `${text}\n${caption}`;
+  for (const match of combined.matchAll(/(?:https?:\/\/|t\.me\/|telegram\.me\/)[^\s<>"'()]+/gi)) {
+    urls.add(match[0]);
+  }
+  for (const match of combined.matchAll(/(?:^|[\s(,，。：:])(@[a-zA-Z][a-zA-Z0-9_]{3,})/g)) {
+    mentions.add(match[1]);
+  }
+
+  const forwardSource = extractForwardSource(message);
+  const urlList = [...urls].slice(0, 20);
+  const mentionList = [...mentions].slice(0, 20);
+  return {
+    urls: urlList,
+    mentions: mentionList,
+    ...(forwardSource !== undefined ? { forwardSource } : {}),
+    hasExternalSignal: urlList.length > 0 || mentionList.length > 0 || forwardSource !== undefined,
+  };
+}
+
+/** 安全反序列化落库在 moderation_queue.payload_json 中的 ContentPayload */
+export function parseContentPayload(raw: string): ContentPayload | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed) || typeof parsed.type !== "string" || !VALID_CONTENT_TYPES.has(parsed.type)) {
+      return null;
+    }
+    const type = parsed.type as ContentType;
+    if (type === "text") {
+      return typeof parsed.text === "string" && parsed.text !== "" ? { type, text: parsed.text } : null;
+    }
+    if (typeof parsed.fileId !== "string" || parsed.fileId === "") return null;
+    const caption =
+      type !== "sticker" && typeof parsed.caption === "string" && parsed.caption !== ""
+        ? parsed.caption
+        : undefined;
+    return { type, fileId: parsed.fileId, ...(caption !== undefined ? { caption } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 按 payload.type 分发中继：text → sendMessage，媒体 → 对应 send*（file_id 直传）。
  * 返回 client 的统一三态结果（不在此消费——retryable/permanent 分支由调用方定夺）。

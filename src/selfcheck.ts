@@ -18,7 +18,7 @@ import { parsePublicBaseUrl, parseSupportChatId } from "./env";
 import { getVerificationSettings } from "./store/settings";
 import type { TelegramResult, WebhookInfo } from "./telegram/types";
 
-/** 当前 schema 的全部业务表（0001 六表 + 0004 delete_confirmations + 0005 broadcasts），与 migrations 目录同评审 */
+/** 当前 schema 的全部业务表（0001 六表 + 0004 delete_confirmations + 0005 broadcasts + 0007 moderation_queue），与 migrations 目录同评审 */
 const EXPECTED_TABLES = [
   "users",
   "topics",
@@ -28,6 +28,7 @@ const EXPECTED_TABLES = [
   "bots",
   "delete_confirmations",
   "broadcasts",
+  "moderation_queue",
 ] as const;
 
 /** 五条必填变量（数组顺序 = 缺失点名顺序） */

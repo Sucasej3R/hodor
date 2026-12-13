@@ -69,14 +69,19 @@ import {
   setRisk,
 } from "../store/users";
 import {
+  getModerationEnabled,
   getVerificationSettings,
+  setModerationEnabled,
   setVerificationEnabled,
   setVerificationMode,
 } from "../store/settings";
+import { parseMuseApiSecret } from "../env";
+import { getModerationStats } from "../store/moderation";
 import { createTelegramClient } from "../telegram/client";
 import { saveDeleteConfirmation } from "../store/deleteConfirmations";
 import type { InlineKeyboardMarkup } from "../telegram/types";
 import { BUILTIN_SPAM_KEYWORDS, getDbSpamKeywords, updateDbSpamKeywords } from "./antispam";
+import { approveReviewAction, listReviewsEnriched } from "./moderation";
 
 /**
  * 备注最大长度（Unicode 码点数）：落库前截断——置顶信息 = 昵称 / ID /
@@ -518,14 +523,23 @@ export async function handleCommand(
         .map((w) => w.trim())
         .filter(Boolean);
       const presetEnabled = env.SPAM_PRESET_ENABLED !== "false";
+      const museSecret = parseMuseApiSecret(env);
+      const museEnabled = museSecret !== null && (await getModerationEnabled(env.HODOR_DB));
+      const modStats = museSecret !== null ? await getModerationStats(env.HODOR_DB, botId) : null;
+      const museLine =
+        museSecret === null
+          ? "未配置 MUSE_API_SECRET（未接管）"
+          : museEnabled
+            ? `已开启 A2 暂扣审核（当前待审 ${modStats?.pending ?? 0} 条，24h 拦截 ${modStats?.spam24h ?? 0} 条）`
+            : `已通过 /modoff 暂停（当前待审 ${modStats?.pending ?? 0} 条）`;
       const lines = [
         "🛡 当前反黑灰产配置状态：",
         `• 内置黑灰产词库：${presetEnabled ? `已开启（共 ${BUILTIN_SPAM_KEYWORDS.length} 词）` : "已关闭"}`,
         `• 环境变量词库（SPAM_KEYWORDS）：${envWords.length > 0 ? envWords.join("、") : "未配置"}`,
         `• 动态词库（D1 数据库）：${dbWords.length > 0 ? dbWords.join("、") : "暂无（可用 /kwadd <词1> <词2> 添加）"}`,
-        `• AI 智能识别：${env.AI_API_KEY?.trim() ? `已开启（模型：${env.AI_MODEL?.trim() || "deepseek-chat"}）` : "未配置 AI_API_KEY"}`,
+        `• Meta Muse 审核接管：${museLine}`,
         "",
-        "管理命令：/kwadd <词1> <词2> | /kwdel <词> | /kwclear",
+        "管理命令：/kwadd <词1> <词2> | /kwdel <词> | /kwclear | /modstatus | /modapprove <ID> | /modon | /modoff",
       ];
       await replyInTopic(env, chatId, threadId, lines.join("\n"));
       return;
@@ -578,6 +592,89 @@ export async function handleCommand(
     if (name === "/kwclear") {
       await updateDbSpamKeywords(env.HODOR_DB, () => []);
       await replyInTopic(env, chatId, threadId, "✅ 已清空全部动态敏感词（内置词库与环境变量不受影响）。");
+      return;
+    }
+  }
+
+  /* ------------- Muse A2 审核人工兜底命令（General 或任意话题可用） ------------- */
+  if (name === "/modstatus" || name === "/modapprove" || name === "/modon" || name === "/modoff") {
+    if (name === "/modon" || name === "/modoff") {
+      const enable = name === "/modon";
+      await setModerationEnabled(env.HODOR_DB, enable);
+      const configured = parseMuseApiSecret(env) !== null;
+      await replyInTopic(
+        env,
+        chatId,
+        threadId,
+        enable
+          ? configured
+            ? "✅ Muse A2 暂扣审核已开启：未信任陌生用户的新消息将先进入待审队列。"
+            : "⚠️ 已记录开启开关，但尚未配置 MUSE_API_SECRET，A2 暂扣暂不生效。"
+          : "✅ Muse A2 暂扣审核已临时暂停：新消息将直接转发到客服群（本地敏感词防线仍生效）。",
+      );
+      return;
+    }
+
+    if (name === "/modstatus") {
+      const configured = parseMuseApiSecret(env) !== null;
+      const enabled = await getModerationEnabled(env.HODOR_DB);
+      const stats = await getModerationStats(env.HODOR_DB, botId);
+      const pendingList = await listReviewsEnriched(env, botId, { status: "pending", limit: 5 });
+      const lines = [
+        "🤖 Meta Muse A2 审核状态：",
+        `• 接入密钥：${configured ? "已配置" : "未配置 MUSE_API_SECRET"}`,
+        `• 运行状态：${configured && enabled ? "运行中（新用户先暂扣待审）" : configured ? "已暂停（/modon 可恢复）" : "未启用"}`,
+        `• 待审队列：${stats.pending} 条`,
+        `• 近 24h 放行 / 拦截 / 拒绝：${stats.approved24h} / ${stats.spam24h} / ${stats.rejected24h}`,
+        `• 已信任用户：${stats.trustedUsers} 人`,
+      ];
+      if (pendingList.length > 0) {
+        lines.push("", "最早待审预览（最多 5 条）：");
+        for (const item of pendingList) {
+          const preview = (item.text ?? item.caption ?? `[${item.content_type}]`).replace(/\s+/g, " ").slice(0, 40);
+          lines.push(`• #${item.review_id} | 用户 ${item.sender.display_name} (${item.sender.user_id})：${preview}`);
+        }
+        lines.push("", "人工紧急放行：/modapprove <审核ID> 或 /modapprove user <用户ID>");
+      }
+      await replyInTopic(env, chatId, threadId, lines.join("\n"));
+      return;
+    }
+
+    if (name === "/modapprove") {
+      const args = parseCommandArgs(params.text);
+      if (!args) {
+        await replyInTopic(
+          env,
+          chatId,
+          threadId,
+          "用法：/modapprove <审核ID>（放行单条并信任用户）或 /modapprove user <用户ID>（放行该用户全部待审并信任）",
+        );
+        return;
+      }
+      const userMatch = args.match(/^user\s+(\d+)$/i);
+      const reviewIdMatch = args.match(/^#?(\d+)$/);
+      if (!userMatch && !reviewIdMatch) {
+        await replyInTopic(env, chatId, threadId, "参数格式无效。用法：/modapprove <审核ID> 或 /modapprove user <用户ID>");
+        return;
+      }
+      const result = await approveReviewAction(env, botId, {
+        ...(userMatch
+          ? { userId: Number(userMatch[1]), approveAllForUser: true }
+          : { reviewId: Number(reviewIdMatch![1]), approveAllForUser: true }),
+        trustUser: true,
+        reason: "管理员手动放行",
+        reviewer: "admin",
+      });
+      if (!result.ok) {
+        await replyInTopic(env, chatId, threadId, `❌ 放行失败：${result.error}`);
+        return;
+      }
+      await replyInTopic(
+        env,
+        chatId,
+        threadId,
+        `✅ 已放行用户 ${result.user_id} 的 ${result.delivered_count} 条待审消息并设为信任（审核 ID：${result.approved_ids.map((id) => `#${id}`).join("、")}）。`,
+      );
       return;
     }
   }

@@ -35,11 +35,16 @@ export interface GovernanceSnapshot {
   isBanned: boolean;
   /** 验证门：is_verified=0 → 拦截并（按策略）出验证题 */
   isVerified: boolean;
-  /**
-   * 高危标记（users.is_risk）：置顶「高危」行与 topic 内 24 小时一次性
+  /** 高危标记（users.is_risk）：置顶「高危」行与 topic 内 24 小时一次性
    * 提醒（claimRiskNoticeSlot）的数据源
    */
   isRisk: boolean;
+  /** 信任标记（users.is_trusted）：Muse/管理员信任后跳过 A2 暂扣队列直通客服群 */
+  isTrusted: boolean;
+  /** getChat 抓到的用户简介与关联频道摘要 JSON（可空） */
+  bio: string | null;
+  /** bio 缓存最近拉取时间（ISO-8601 UTC，可空） */
+  bioFetchedAt: string | null;
   /**
    * 验证通过时间（users.verified_at）：VERIFY_TTL_HOURS 过期判定用
    * （字典序比较，util 契约）；未验证 / 已撤销 → null
@@ -78,6 +83,9 @@ export const NOTICE_SLOT_WINDOW_MS = 60_000;
 /** 限频固定窗口长度：距 rate_window_start ≥ 60s 即重置计数 */
 export const RATE_WINDOW_MS = 60_000;
 
+/** 用户 Bio 缓存有效期：10 分钟内不重复调 getChat */
+export const USER_BIO_CACHE_TTL_MS = 10 * 60_000;
+
 /** 高危提醒窗口：同一高危用户 24 小时内最多提醒 1 次 */
 export const RISK_NOTICE_WINDOW_MS = 24 * 3600_000;
 
@@ -100,7 +108,7 @@ export async function ensureUser(
   const existing = await db
     .prepare(
       `SELECT first_name, last_name, username, first_seen_at, is_banned, is_verified,
-         is_risk, verified_at, verify_answer, verify_msg_id,
+         is_risk, is_trusted, bio, bio_fetched_at, verified_at, verify_answer, verify_msg_id,
          verify_request_hash, verify_request_generation
        FROM users WHERE bot_id = ? AND user_id = ?`,
     )
@@ -113,6 +121,9 @@ export async function ensureUser(
       is_banned: number;
       is_verified: number;
       is_risk: number;
+      is_trusted: number;
+      bio: string | null;
+      bio_fetched_at: string | null;
       verified_at: string | null;
       verify_answer: number | null;
       verify_msg_id: number | null;
@@ -141,6 +152,9 @@ export async function ensureUser(
       isBanned: false,
       isVerified: false,
       isRisk: false,
+      isTrusted: false,
+      bio: null,
+      bioFetchedAt: null,
       verifiedAt: null,
       verifyAnswer: null,
       verifyMsgId: null,
@@ -183,6 +197,9 @@ export async function ensureUser(
     isBanned: existing.is_banned === 1,
     isVerified: existing.is_verified === 1,
     isRisk: existing.is_risk === 1,
+    isTrusted: existing.is_trusted === 1,
+    bio: existing.bio,
+    bioFetchedAt: existing.bio_fetched_at,
     verifiedAt: existing.verified_at,
     verifyAnswer: existing.verify_answer,
     verifyMsgId: existing.verify_msg_id,
@@ -209,7 +226,7 @@ export async function getGovernanceSnapshot(
   const row = await db
     .prepare(
       `SELECT first_name, last_name, username, first_seen_at, is_banned, is_verified,
-         is_risk, verified_at, verify_answer, verify_msg_id,
+         is_risk, is_trusted, bio, bio_fetched_at, verified_at, verify_answer, verify_msg_id,
          verify_request_hash, verify_request_generation
        FROM users WHERE bot_id = ? AND user_id = ?`,
     )
@@ -222,6 +239,9 @@ export async function getGovernanceSnapshot(
       is_banned: number;
       is_verified: number;
       is_risk: number;
+      is_trusted: number;
+      bio: string | null;
+      bio_fetched_at: string | null;
       verified_at: string | null;
       verify_answer: number | null;
       verify_msg_id: number | null;
@@ -233,6 +253,9 @@ export async function getGovernanceSnapshot(
     isBanned: row.is_banned === 1,
     isVerified: row.is_verified === 1,
     isRisk: row.is_risk === 1,
+    isTrusted: row.is_trusted === 1,
+    bio: row.bio,
+    bioFetchedAt: row.bio_fetched_at,
     verifiedAt: row.verified_at,
     verifyAnswer: row.verify_answer,
     verifyMsgId: row.verify_msg_id,
@@ -398,6 +421,7 @@ export async function setBanned(
       banned
         ? `UPDATE users SET
              is_banned = 1,
+             is_trusted = 0,
              verify_answer = NULL, verify_msg_id = NULL,
              verify_request_hash = NULL, verify_request_expires_at = NULL,
              verify_request_generation = NULL, verify_submit_not_before = NULL
@@ -456,6 +480,35 @@ export async function setRisk(
       "UPDATE users SET is_risk = ?, risk_notice_at = NULL WHERE bot_id = ? AND user_id = ?",
     )
     .bind(risk ? 1 : 0, botId, userId)
+    .run();
+}
+
+/**
+ * 信任标记：Muse 审核或管理员确认非广告用户后置 1，后续消息跳过 A2 暂扣队列直通客服群；
+ * 封禁时自动清 0，也可显式撤回信任。幂等 setter。
+ */
+export async function setUserTrusted(
+  db: D1Database,
+  botId: number,
+  userId: number,
+  trusted: boolean,
+): Promise<void> {
+  await db
+    .prepare("UPDATE users SET is_trusted = ? WHERE bot_id = ? AND user_id = ?")
+    .bind(trusted ? 1 : 0, botId, userId)
+    .run();
+}
+
+/** 写入用户简介/关联频道缓存（getChat 抓取后更新，配合 USER_BIO_CACHE_TTL_MS 避免每条消息重复请求） */
+export async function updateUserBioCache(
+  db: D1Database,
+  botId: number,
+  userId: number,
+  bioJson: string,
+): Promise<void> {
+  await db
+    .prepare("UPDATE users SET bio = ?, bio_fetched_at = ? WHERE bot_id = ? AND user_id = ?")
+    .bind(bioJson, nowIso(), botId, userId)
     .run();
 }
 

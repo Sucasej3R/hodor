@@ -303,12 +303,61 @@ export interface WebhookInfo {
   last_error_message?: string;
 }
 
+/* ------------------------------------------------------------------ */
+/* getChat / getFile / downloadFile —— Muse 审核资料与图片代理          */
+/* ------------------------------------------------------------------ */
+
+export interface GetChatParams {
+  chat_id: number;
+}
+
+export interface TelegramPersonalChatRef {
+  id: number;
+  type?: string;
+  title?: string;
+  username?: string;
+}
+
+/** getChat 返回的用户资料最小子集（用于抽取 Bio 与主页关联频道） */
+export interface TelegramChatInfo {
+  id: number;
+  type: string;
+  username?: string;
+  first_name?: string;
+  last_name?: string;
+  bio?: string;
+  personal_chat?: TelegramPersonalChatRef;
+}
+
+export interface GetFileParams {
+  file_id: string;
+}
+
+export interface TelegramFileInfo {
+  file_id: string;
+  file_unique_id?: string;
+  file_size?: number;
+  file_path?: string;
+}
+
+export interface TelegramDownloadedFile {
+  bytes: Uint8Array;
+  contentType: string;
+  filePath: string;
+}
+
 /** client 工厂返回的方法集（全部经 request() 分类，无一旁路） */
 export interface TelegramClient {
   setWebhook(params: SetWebhookParams): Promise<TelegramResult<boolean>>;
   deleteWebhook(): Promise<TelegramResult<boolean>>;
   getMe(): Promise<TelegramResult<TelegramBotUser>>;
   getWebhookInfo(): Promise<TelegramResult<WebhookInfo>>;
+  getChat(params: GetChatParams): Promise<TelegramResult<TelegramChatInfo>>;
+  getFile(params: GetFileParams): Promise<TelegramResult<TelegramFileInfo>>;
+  downloadFile(
+    filePath: string,
+    maxBytes?: number,
+  ): Promise<TelegramResult<TelegramDownloadedFile>>;
   sendMessage(params: SendMessageParams): Promise<TelegramResult<SendMessageResult>>;
   forwardMessage(
     params: ForwardMessageParams,

@@ -168,3 +168,20 @@ function upsertSettingStatement(db: D1Database, key: string, value: string): D1P
     )
     .bind(key, value);
 }
+
+/**
+ * Muse A2 暂扣审核运行时开关（settings.muse_moderation_enabled = "1"/"0"）：
+ * 缺失或非法值默认回退 true（配置了 MUSE_API_SECRET 即自动开启，/modoff 可临时暂停）。
+ */
+export async function getModerationEnabled(db: D1Database): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT value FROM settings WHERE key = 'muse_moderation_enabled'")
+    .first<{ value: string }>();
+  if (row?.value === "0") return false;
+  return true;
+}
+
+/** 切换 Muse A2 暂扣审核运行时开关（/modon /modoff 唯一写入口，幂等） */
+export async function setModerationEnabled(db: D1Database, enabled: boolean): Promise<void> {
+  await upsertSettingStatement(db, "muse_moderation_enabled", enabled ? "1" : "0").run();
+}

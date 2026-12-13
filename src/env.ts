@@ -116,6 +116,33 @@ export function parsePublicBaseUrl(env: Cloudflare.Env): URL | null {
   return url;
 }
 
+/** 解析 MUSE_API_SECRET：缺失 / 空白 → null（视同未启用 Muse 接管） */
+export function parseMuseApiSecret(env: Cloudflare.Env): string | null {
+  const raw = env.MUSE_API_SECRET?.trim();
+  return raw ? raw : null;
+}
+
+/** 解析 MUSE_WEBHOOK_URL：仅接受无凭据的 HTTPS URL，非法或缺失 → null */
+export function parseMuseWebhookUrl(env: Cloudflare.Env): string | null {
+  const raw = env.MUSE_WEBHOOK_URL?.trim();
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:") return null;
+    if (url.username !== "" || url.password !== "") return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** 解析 MUSE_HOLD_NOTICE：暂扣提示语（选填，字面 \n 解释为换行）；缺失 → null（静默暂扣） */
+export function parseMuseHoldNotice(env: Cloudflare.Env): string | null {
+  const raw = env.MUSE_HOLD_NOTICE?.trim();
+  if (!raw) return null;
+  return raw.replace(/\\n/g, "\n");
+}
+
 /**
  * 常量时间字符串比较（用于 ADMIN_SECRET 路径段 / TELEGRAM_WEBHOOK_SECRET 头校验）。
  *

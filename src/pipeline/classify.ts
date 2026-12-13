@@ -69,6 +69,14 @@ export interface TelegramMessageRef {
   animation?: unknown;
   /** 媒体 caption（与 photo/video/voice/audio/document/animation 搭配，sticker 不可能携带） */
   caption?: unknown;
+  /** 文本 / caption 富文本实体（含 text_link 隐藏超链、url、mention 等，运行时安全提取） */
+  entities?: unknown;
+  caption_entities?: unknown;
+  /** 转发来源（Bot API 7.0+ forward_origin 及旧版 forward_* 兜底） */
+  forward_origin?: unknown;
+  forward_from?: unknown;
+  forward_from_chat?: unknown;
+  forward_sender_name?: unknown;
   forum_topic_closed?: unknown;
   forum_topic_reopened?: unknown;
 }

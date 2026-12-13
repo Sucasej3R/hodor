@@ -129,6 +129,10 @@ const GENERAL_GLOBAL_COMMAND_NAMES: ReadonlySet<string> = new Set([
   "kwadd",
   "kwdel",
   "kwclear",
+  "modstatus",
+  "modapprove",
+  "modon",
+  "modoff",
 ]);
 
 export function isGeneralGlobalCommand(text: string | undefined): boolean {

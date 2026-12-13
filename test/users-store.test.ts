@@ -118,6 +118,9 @@ describe("store: ensureUser 三态返回 + 治理快照", () => {
       isBanned: false,
       isVerified: false,
       isRisk: false, // 快照新字段：新档默认（原「治理默认态」意图不变）
+      isTrusted: false, // Muse A2 审核快照新字段：新档默认未信任
+      bio: null,
+      bioFetchedAt: null,
       verifiedAt: null,
       verifyAnswer: null,
       verifyMsgId: null,

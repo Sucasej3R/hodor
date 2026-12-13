@@ -47,7 +47,7 @@
 # 缺省按 webhook 请求的 origin 推导，一般无需配置（多页面域名等特殊部署才需要）
 # PUBLIC_BASE_URL=https://hodor.example.workers.dev
 
-# ==================== 反黑灰产广告配置（敏感词 + AI 识别） ====================
+# ==================== 反黑灰产广告配置（敏感词 + Meta Muse 接管 A2 审核） ====================
 # 【选填 Var】自定义敏感词（逗号分隔，支持普通词及 re: 开头的正则；系统已默认内置常见 TG 黑灰产词库）
 # SPAM_KEYWORDS=跑分,U商,代发,看简介,re:vx\s*[a-zA-Z0-9_-]{5,}
 
@@ -57,11 +57,11 @@
 # 【选填 Var】识别出黑灰产广告后是否自动永久封禁并清理其话题（默认 true 开启）
 # SPAM_AUTO_BAN=true
 
-# 【选填 Secret】AI 反垃圾 API Key（填入后自动开启 AI 语义识别；推荐 DeepSeek 或硅基流动免费模型）
-# AI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+# 【选填 Secret】Meta Muse 鉴权密钥（≥24 位随机字符串；配置后开启 /mcp、/api/muse/* 及新用户消息暂扣待审 A2 模式）
+# MUSE_API_SECRET=change-me-muse-api-secret
 
-# 【选填 Var】AI 接口地址（OpenAI 兼容格式；默认 https://api.deepseek.com/v1，硅基流动可填 https://api.siliconflow.cn/v1）
-# AI_BASE_URL=https://api.deepseek.com/v1
+# 【选填 Var】可选：新消息进入待审队列时异步 POST 唤醒 Muse 的 HTTPS Webhook 地址（留空则由 Muse 定时轮询 /mcp）
+# MUSE_WEBHOOK_URL=https://your-muse-trigger.example.com/hook
 
-# 【选填 Var】AI 模型名称（默认 deepseek-chat；硅基流动免费模型可填 Qwen/Qwen2.5-7B-Instruct）
-# AI_MODEL=deepseek-chat
+# 【选填 Var】可选：新消息被暂扣等待审核时给用户的短提示（支持 \n 换行）；留空则静默暂扣（推荐，防广告号试探）
+# MUSE_HOLD_NOTICE=消息已收到，正在审核中，请稍候。

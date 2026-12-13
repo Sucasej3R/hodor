@@ -9,6 +9,9 @@ import {
   parseAdminIds,
   parseMaxAttempts,
   parseMaxMessagesPerMinute,
+  parseMuseApiSecret,
+  parseMuseHoldNotice,
+  parseMuseWebhookUrl,
   parsePublicBaseUrl,
   parseSupportChatId,
   parseVerifyTtlHours,
@@ -217,5 +220,29 @@ describe("timingSafeEqualStrings（SHA-256 摘要常量时间比较）", () => {
  it("空串：等 / 不等", async () => {
     await expect(timingSafeEqualStrings("", "")).resolves.toBe(true);
     await expect(timingSafeEqualStrings("", "x")).resolves.toBe(false);
+  });
+});
+
+describe("Muse 审核环境变量解析", () => {
+  it("parseMuseApiSecret：缺失/空白 → null；非空 trim 后返回", () => {
+    expect(parseMuseApiSecret(envWith({ MUSE_API_SECRET: undefined }))).toBeNull();
+    expect(parseMuseApiSecret(envWith({ MUSE_API_SECRET: "   " }))).toBeNull();
+    expect(parseMuseApiSecret(envWith({ MUSE_API_SECRET: "  muse-secret-123  " }))).toBe(
+      "muse-secret-123",
+    );
+  });
+
+  it("parseMuseWebhookUrl：仅接受无凭据的 HTTPS URL", () => {
+    expect(parseMuseWebhookUrl(envWith({ MUSE_WEBHOOK_URL: undefined }))).toBeNull();
+    expect(parseMuseWebhookUrl(envWith({ MUSE_WEBHOOK_URL: "http://muse.example.com/hook" }))).toBeNull();
+    expect(parseMuseWebhookUrl(envWith({ MUSE_WEBHOOK_URL: "https://u:p@muse.example.com/hook" }))).toBeNull();
+    expect(parseMuseWebhookUrl(envWith({ MUSE_WEBHOOK_URL: "https://muse.example.com/hook?k=1" }))).toBe(
+      "https://muse.example.com/hook?k=1",
+    );
+  });
+
+  it("parseMuseHoldNotice：支持字面 \\n 转换行，空白返回 null", () => {
+    expect(parseMuseHoldNotice(envWith({ MUSE_HOLD_NOTICE: "" }))).toBeNull();
+    expect(parseMuseHoldNotice(envWith({ MUSE_HOLD_NOTICE: "第一行\\n第二行" }))).toBe("第一行\n第二行");
   });
 });

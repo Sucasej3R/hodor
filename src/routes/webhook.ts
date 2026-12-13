@@ -61,6 +61,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export async function handleWebhook(
   request: Request,
   env: Cloudflare.Env,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   /* ---------------- ① 头鉴权：统一 401，之前零 DB 写 ---------------- */
   const presented = request.headers.get("x-telegram-bot-api-secret-token") ?? "";
@@ -162,7 +163,7 @@ export async function handleWebhook(
       if (!message) {
         console.warn(`[webhook] update ${updateId}: classify=${kind} 但 message 缺失`);
       } else if (kind === "inbound") {
-        await handleInbound(env, botId, message, verifyOrigin);
+        await handleInbound(env, botId, message, verifyOrigin, ctx);
       } else {
         // General 全局命令（classify 只放行 /broadcast 之外的配置命令集）：
         // General 发言不带 message_thread_id 字段 → 归一化为 GENERAL_THREAD_ID

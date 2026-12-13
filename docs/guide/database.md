@@ -1,6 +1,6 @@
 # 数据表
 
-hodor 只依赖一个 D1 数据库，共八张表。
+hodor 只依赖一个 D1 数据库，共九张表。
 
 **全局约定**：
 
@@ -30,6 +30,9 @@ UNIQUE `(bot_id, user_id)`
 | `status` | TEXT | `active` / `deleted`（`/archive` 后置 deleted 表示软归档；重新通过验证并恢复会话后置 active；`/deluser` 物理删除时删行） |
 | `is_banned` | 0/1 | `/ban` 禁言标记 |
 | `is_risk` | 0/1 | `/risk` 高危标记 |
+| `is_trusted` | 0/1 | Muse / 管理员信任标记（`1` 时跳过 A2 暂扣队列直通客服群；`/ban` 时自动清 `0`） |
+| `bio` | TEXT | `getChat` 抓取的用户简介与主页关联频道摘要 JSON（供本地敏感词与 Muse 审核使用） |
+| `bio_fetched_at` | TEXT | `bio` 缓存最近抓取时间（ISO-8601 UTC，10 分钟内复用不重复请求） |
 | `is_verified` / `verified_at` | 0/1, TEXT | 验证状态与通过时间 |
 | `verify_answer` / `verify_msg_id` | INTEGER | 待验证题目的正确答案与验证消息 ID（出题时写入，通过后清空）；Turnstile 模式的网页请求不使用这两列（保持 NULL） |
 | `verify_request_hash` | TEXT | 当前挑战的请求身份摘要（原始随机标识的 SHA-256 十六进制，64 小写字符）。math / button / turnstile 三模式共用的统一栅栏：出题预留时写入，Telegram 送达后回填 `verify_msg_id`、网页通过 / 回调通过、撤销、封禁、全局清题与模式 / 开关真变化时清空。NULL = 当前无有效挑战 |
@@ -97,6 +100,8 @@ UNIQUE `(bot_id, user_id)` **和** UNIQUE `(bot_id, thread_id)` 双向唯一：
 | `verify_enabled` | `1` / `0` | `/verifyon` / `/verifyoff` |
 | `verify_mode` | `math` / `button` / `turnstile` | `/verifymode_math|button|turnstile`（General 执行）或别名 `/verifymode <模式>`；`/verifymode` 无参数只查看 |
 | `verify_generation` | 非负整数（缺失按 `0` 解释） | 实例验证配置版本。模式 / 开关**真变化**时在同一事务内 +1 并清空全部 pending（含 `verify_request_hash` 等四列）；同模式 / 同值重复设置、无参查看与非法参数不推进版本、不清 pending。保留 `is_verified` / `verified_at`（不强制已验证用户重验） |
+| `spam_keywords` | JSON 字符串数组 | 动态敏感词库（`/kwadd`、`/kwdel`、`/kwclear` 与 Muse `manage_spam_keywords` 读写） |
+| `muse_moderation_enabled` | `1` / `0` | `/modon` / `/modoff` 控制 Muse A2 暂扣审核开关（缺失默认 `1`，前提为已配置 `MUSE_API_SECRET`） |
 
 存库而非环境变量的原因：命令切换需要即时生效，不改 env、不重新部署。
 模式 / 开关变化与版本推进、pending 清空在一个 D1 batch（事务）内完成，幂等性以事务内的实际状态判定。
@@ -160,12 +165,36 @@ UNIQUE `(bot_id, source_update_id)`：同一发起 update 重推不新建第二�
 
 `/wipealldata` 确认后先取消 preparing/pending 行，并把 sending 行标为 failed（结果未知，发送循环会在下一位收件人前停止），再随清库删除整表；已进入 Telegram 的单条请求无法撤回。`/deluser` 不改广播行（冻结名单中的被删用户由发送前复核剔除并计失败）。
 
+## moderation_queue — Meta Muse A2 暂扣审核队列
+
+启用 `MUSE_API_SECRET` 后，未信任（`users.is_trusted = 0`）且未曾获管理员回复的陌生用户入站消息先暂存于本表，绝不在客服群创建话题；经 Muse（`/mcp` 或 `/api/muse/*`）或管理员（`/modapprove`）放行后再走共享入站投递链转发。
+
+UNIQUE `(bot_id, user_id, private_msg_id)`：同一私聊消息重推幂等去重，绝不产生重复待审行。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | INTEGER PK | 自增审核 ID |
+| `bot_id` / `user_id` | INTEGER | 归属 bot 与发信用户 |
+| `private_msg_id` | INTEGER | 私聊原消息 ID（幂等锚点，放行写入 `messages` 账本时透传） |
+| `content_type` | TEXT | `text` / `photo` / `video` / `voice` / `audio` / `document` / `sticker` / `animation` |
+| `payload_json` | TEXT | 序列化后的 `ContentPayload`，放行时原样交给 `deliverInboundPayload` 转发 |
+| `meta_json` | TEXT | 提取出的隐藏链接、@提及、转发来源及当时快照的 Bio 信息 JSON |
+| `status` | TEXT | `pending`（待审）/ `approved`（已放行转发）/ `spam`（判广告封禁）/ `rejected`（单条丢弃不封禁） |
+| `reason` | TEXT | 放行 / 拦截 / 拒绝理由 |
+| `reviewer` | TEXT | 裁决者标识（如 `muse` / `admin`） |
+| `created_at` / `reviewed_at` | TEXT | 入队时间与裁决时间（ISO-8601 UTC） |
+
+索引：`(bot_id, status, id)`、`(bot_id, user_id, id)`、UNIQUE `(bot_id, user_id, private_msg_id)`。
+
+`/deluser` 物理删除用户时一并删除该用户的队列行；`/wipealldata` 全清时随用户数据清空整表。
+
 ## 表间关系
 
 ```
 bots ──1:n── users ──1:1── topics
               │              │
-              └──1:n── messages ──┘   （messages 同时归属 user 与 topic）
+              ├──1:n── messages ──┘   （messages 同时归属 user 与 topic）
+              └──1:n── moderation_queue
 
 settings、processed_updates、delete_confirmations、broadcasts 为独立表
 ```
